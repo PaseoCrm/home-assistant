@@ -1,0 +1,4 @@
+# Paseo's release key (made once on the owner's Mac by gateway/paseo-gateway/build.sh --make-key; the private half never
+# leaves the Mac). A gateway version is installed only when its release.json is signed by this key (namespace
+# paseo-gateway). build.sh refuses to build the add-on while this file has no key line.
+paseo-release namespaces="paseo-gateway" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEf1Jb1krPl1L1H2hImmJC2pXSb6ThIYSSDxMPnjjhVk
