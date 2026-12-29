@@ -1,0 +1,5 @@
+# Home Assistant builds a local add-on with BUILD_FROM = its own base image unless told otherwise: the launcher needs
+# Node 22 on Alpine (the same base as the gateway bundles it downloads, so their native modules match).
+build_from:
+  aarch64: node:22-alpine
+  amd64: node:22-alpine
