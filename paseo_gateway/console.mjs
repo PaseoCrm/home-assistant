@@ -4,6 +4,7 @@
  * Platform"). sshd runs this as the ForceCommand for Paseo's control key (user paseo; sshd_config): exactly these words,
  * nothing else — the answers come from the launcher (127.0.0.1:3059), never a shell:
  *   status · log · restart · update · rollback · reboot · nettest · access (read Paseo's access keys now)
+ * PASEO_CONSOLE_PORT (run.sh, in this business's own sshd config) names the launcher of THIS business; 3059 by default.
  * "reboot" restarts this add-on through Home Assistant's Supervisor (never the Home Assistant host itself: we never touch
  * HA OS). The log is the brain's RAM ring with phone numbers and keys masked.
  */
@@ -15,7 +16,7 @@ const WORDS = { status: ['GET', '/status'], log: ['GET', '/log'], restart: ['POS
 
 function local(method, path) {
   return new Promise((resolve) => {
-    const req = http.request({ host: '127.0.0.1', port: 3059, method, path, timeout: 600_000 }, (res) => {
+    const req = http.request({ host: '127.0.0.1', port: Number(process.env.PASEO_CONSOLE_PORT) || 3059, method, path, timeout: 600_000 }, (res) => {
       let b = ''; res.on('data', (d) => { b += d; }); res.on('end', () => resolve(b));
     });
     req.on('error', (e) => resolve(JSON.stringify({ error: `the launcher did not answer: ${e.message}` })));

@@ -15,7 +15,10 @@
  * Nothing WhatsApp-related is written to disk: the login stays in the brain's RAM. The brain's log is kept in RAM (a
  * ring of RING lines, phone-number-like digits masked) for the console; only short lines reach the add-on's log.
  *
- *   createLauncher({ data, factoryDir, signers, arch, api, spawnBrain, fetchHealth, now, log, localToken }) → launcher
+ *   createLauncher({ data, factoryDir, signers, arch, api, spawnBrain, fetchHealth, now, log, localToken,
+ *                    brainPort, consolePort, sshPort, callsDir, takeTurn }) → launcher
+ *     the last five: this business's own on a gateway with several (businesses.mjs); an update waits ('busy') while
+ *     another business on it updates
  *     .brainLocal(method, path, json) → the brain's answer on 127.0.0.1:3050 with the local token (the test switch)
  *     .brainHealth() → the brain's /box-health | null
  *   writeAtomic(file, text)   readState(data)   VERSION, compareVersions                                   (exported for tests)
@@ -83,7 +86,7 @@ export const maskLine = (l) => String(l).replace(/\+?\d[\d ]{6,}\d/g, (m) => `${
 
 export function createLauncher({ data = '/data', factoryDir = '/opt/paseo-gateway/factory', signers = '/opt/paseo-gateway/allowed_signers', arch = process.arch === 'arm64' ? 'arm64' : 'amd64',
     api, spawnBrain = null, fetchHealth = null, now = () => Date.now(), sleep = (ms) => new Promise((r) => setTimeout(r, ms)), log = (l) => console.log(`[paseo-gateway] ${l}`),
-    localToken = crypto.randomBytes(32).toString('hex') } = {}) {
+    localToken = crypto.randomBytes(32).toString('hex'), brainPort = 3050, consolePort = 3059, sshPort = 2222, callsDir = null, takeTurn = () => () => {} } = {}) {
     const versionsDir = path.join(data, 'gateway', 'versions');
     const dlDir = path.join(data, 'gateway', 'download');
     const ring = [];
@@ -174,6 +177,11 @@ export function createLauncher({ data = '/data', factoryDir = '/opt/paseo-gatewa
             return p;
         },
         async checkOnce() {
+            const done = takeTurn();
+            if (!done) return 'busy';
+            try { return await l.checkNow(); } finally { done(); }
+        },
+        async checkNow() {
             const s = await readState(data);
             const current = s.current || factoryVersion;
             const r = await api.release(arch);
@@ -260,7 +268,7 @@ export function createLauncher({ data = '/data', factoryDir = '/opt/paseo-gatewa
         },
 
         /** The support console's local answers (127.0.0.1 only; console.mjs is what sshd runs for Paseo). */
-        serveConsole(port = 3059, extra = {}) {
+        serveConsole(port = consolePort, extra = {}) {
             const srv = http.createServer(async (req, res) => {
                 const send = (code, body) => { res.writeHead(code, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)); };
                 try {
@@ -282,8 +290,9 @@ export function createLauncher({ data = '/data', factoryDir = '/opt/paseo-gatewa
         const child = spawn(process.execPath, [path.join(dir, 'index.js')], {
             cwd: '/tmp', stdio: ['ignore', 'pipe', 'pipe'],
             env: { PATH: process.env.PATH, NODE_ENV: 'production', WA_STORE: 'remote', BOX_API_URL: process.env.BOX_API_URL, ...(process.env.BOX_API_INSECURE_LOCAL === '1' ? { BOX_API_INSECURE_LOCAL: '1' } : {}), BOX_KEY_FILE: path.join(data, 'box_key.pem'),
-                BOX_BOOT_ID: process.env.BOX_BOOT_ID, GATEWAY_VERSION: version, PORT: '3050', HOST: '127.0.0.1', LOG_LEVEL: process.env.GATEWAY_LOG_LEVEL || 'warn',
-                BOX_LOCAL_TOKEN: localToken, BOX_HOST_FACTS_URL: 'http://127.0.0.1:3059/host' },
+                BOX_BOOT_ID: process.env.BOX_BOOT_ID, GATEWAY_VERSION: version, PORT: String(brainPort), HOST: '127.0.0.1', LOG_LEVEL: process.env.GATEWAY_LOG_LEVEL || 'warn',
+                BOX_LOCAL_TOKEN: localToken, BOX_HOST_FACTS_URL: `http://127.0.0.1:${consolePort}/host`,
+                GATEWAY_SSH_PORT: String(sshPort), ...(callsDir ? { GATEWAY_CALLS_DIR: callsDir } : {}) },
         });
         for (const s of [child.stdout, child.stderr]) {
             let buf = '';
@@ -294,9 +303,11 @@ export function createLauncher({ data = '/data', factoryDir = '/opt/paseo-gatewa
     /** One call to the brain's local door (its test switch) with this launcher's token. → its JSON answer, or throws. */
     /** The brain's /box-health (null when it doesn't answer). */
     l.brainHealth = () => (fetchHealth || defaultHealth)().catch(() => null);
-    l.brainLocal = (method, p, json) => new Promise((resolve, reject) => {
+    /** The same of another business's gateway on this device, by its port (the add-on's page). */
+    l.healthOf = (port) => defaultHealth(port).catch(() => null);
+    l.brainLocal = (method, p, json, port = brainPort) => new Promise((resolve, reject) => {
         const body = json === undefined ? null : Buffer.from(JSON.stringify(json));
-        const req = http.request({ host: '127.0.0.1', port: 3050, method, path: p, timeout: 10_000,
+        const req = http.request({ host: '127.0.0.1', port, method, path: p, timeout: 10_000,
             headers: { 'X-Box-Local': localToken, ...(body ? { 'Content-Type': 'application/json', 'Content-Length': body.length } : {}) } }, (res) => {
             let b = ''; res.on('data', (d) => { b += d; });
             res.on('end', () => {
@@ -310,9 +321,9 @@ export function createLauncher({ data = '/data', factoryDir = '/opt/paseo-gatewa
         req.on('timeout', () => req.destroy(new Error('no answer in 10 s')));
         req.end(body || undefined);
     });
-    async function defaultHealth() {
+    async function defaultHealth(port = brainPort) {
         return new Promise((resolve) => {
-            const req = http.get('http://127.0.0.1:3050/box-health', { timeout: 5000 }, (res) => {
+            const req = http.get(`http://127.0.0.1:${port}/box-health`, { timeout: 5000 }, (res) => {
                 let b = ''; res.on('data', (d) => { b += d; }); res.on('end', () => { try { resolve(JSON.parse(b)); } catch { resolve(null); } });
             });
             req.on('error', () => resolve(null)); req.on('timeout', () => { req.destroy(); resolve(null); });

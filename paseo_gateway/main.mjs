@@ -5,6 +5,8 @@
  * console's local answers, and the add-on's page in Home Assistant (ingress.mjs: the test switch "Pretend Paseo is
  * down", which lives in the brain). Only short lines go to the add-on's log (Home Assistant keeps it on its disk): never
  * a message, a phone number or a key.
+ * One of these runs per business on the gateway (supervisor.mjs). Slot 0, the device's own business, also asks Paseo every
+ * minute which other businesses belong here (businesses.mjs) and serves the page in Home Assistant.
  * The host facts (UPS, disk) go to Paseo with the brain's link heartbeat once a server takes them there (the brain's
  * /box-health says healthOnLink; it reads them from /host here); until then — an older brain or server — POST /host
  * every minute, as before.
@@ -19,6 +21,7 @@ import { createLauncher, CHECK_MS, writeAtomic } from './launcher.mjs';
 import { signRequest, publicOf } from './box-sign.js';
 import { makeCall, connectBox } from './link.mjs';
 import { createIngress, INGRESS_PORT } from './ingress.mjs';
+import { APP_VERSION, portsOf, readBusinesses, syncBusinesses, takeTurn } from './businesses.mjs';
 
 const DATA = process.env.PASEO_DATA_DIR || '/data';
 const ACCESS = process.env.PASEO_ACCESS_DIR || '/etc/paseo-access';
@@ -27,7 +30,10 @@ const KEY = fs.readFileSync(`${DATA}/box_key.pem`, 'utf8');
 const PUB = publicOf(KEY);
 const BOOT = process.env.BOX_BOOT_ID || `b${crypto.randomBytes(8).toString('hex')}`;
 process.env.BOX_BOOT_ID = BOOT; // the brain uses the same start id (the Box API sees one start of this box)
-const log = (l) => console.log(`[paseo-gateway] ${new Date().toISOString().slice(0, 19)} ${l}`);
+const SLOT = Number(process.env.PASEO_SLOT) || 0;
+const PORTS = portsOf(SLOT);
+let ownName = 'this gateway'; // the device's own name in Paseo (its principal: box:<name>), for the page
+const log = (l) => console.log(`[paseo-gateway${process.env.PASEO_NAME ? ` ${process.env.PASEO_NAME}` : ''}] ${new Date().toISOString().slice(0, 19)} ${l}`);
 
 const call = makeCall({ api: API, privatePem: KEY, publicKey: PUB, boot: BOOT });
 const api = {
@@ -53,6 +59,7 @@ async function syncAccess() {
   const ctl = KEYLINE.test(a.controlKey || '') ? `restrict ${a.controlKey.split(' ').slice(0, 2).join(' ')} paseo-control\n` : '';
   const ca = KEYLINE.test(a.shellCa || '') ? `${a.shellCa.split(' ').slice(0, 2).join(' ')} paseo-shell-ca\n` : '';
   const principal = /^box:[a-z0-9-]{3,40}$/.test(a.principal || '') ? `${a.principal}\n` : '';
+  if (principal) ownName = principal.trim().slice(4);
   await fsp.mkdir(ACCESS, { recursive: true, mode: 0o755 });
   for (const [f, text] of [['control_keys', ctl], ['shell_ca.pub', ca], ['shell_principals', principal]]) {
     await writeAtomic(`${ACCESS}/${f}`, text);
@@ -80,6 +87,8 @@ async function nettest() {
 
 /** Plug-and-play: a box Paseo doesn't know yet shows itself in Platform (nothing typed). */
 async function enrol() {
+  // Another business on this gateway: Platform made its row and slot 0 registers its keys, so it never shows itself.
+  if (SLOT) return { state: 'its keys are being registered' };
   const serial = (() => { for (const f of ['/proc/device-tree/serial-number', '/etc/machine-id']) { try { return fs.readFileSync(f, 'utf8').replace(/\0/g, '').trim().slice(0, 64); } catch { /* next */ } } return null; })();
   const body = { boxKey: PUB, tunnelKey: fs.readFileSync(`${DATA}/ssh/id_ed25519.pub`, 'utf8').trim(), hostKey: fs.readFileSync(`${DATA}/ssh/ssh_host_ed25519_key.pub`, 'utf8').trim(),
     kind: 'ha', serial, model: `Home Assistant ${process.arch}` };
@@ -114,30 +123,47 @@ async function hostFacts() {
 /** Today's POST /host body (the brain sends the same with its link heartbeat). */
 async function hostReport() { const f = await hostFacts(); return { ups: await upsState(), diskFreeMb: f.diskFreeMb ?? null, ssdWearPct: null }; }
 
-const launcher = createLauncher({ data: DATA, api, log });
+const launcher = createLauncher({ data: DATA, api, log, brainPort: PORTS.brain, consolePort: PORTS.console, sshPort: PORTS.ssh, callsDir: process.env.GATEWAY_CALLS_DIR || null, takeTurn,
+  ...(process.env.PASEO_LOCAL_TOKEN ? { localToken: process.env.PASEO_LOCAL_TOKEN } : {}) });
 await launcher.init();
 // THIS start says hello first (else every other call is refused as a stale start), enrolling if Paseo doesn't know it.
-await connectBox({ call, enrol, boot: BOOT, log });
+await connectBox({ call, enrol, boot: BOOT, log, ...(SLOT ? { unknownMs: 10_000 } : {}) });
 await launcher.flushReports().catch((err) => log(`reports not sent yet: ${err.message}`));
 await syncAccess().catch((err) => log(`remote access keys not read yet: ${err.message}`));
-launcher.serveConsole(3059, {
+launcher.serveConsole(PORTS.console, {
   status: hostFacts, '/nettest': () => nettest(), '/host': () => hostReport(),
   '/access': async () => { await syncAccess(); return { ok: true }; },
   // Restart THIS add-on through the Supervisor (never the Home Assistant host): the token is in the launcher's env only.
   '/reboot': async () => {
+    // One of several: only this business starts again (supervisor.mjs starts it), the others carry on.
+    if (SLOT) { setTimeout(() => process.kill(process.pid, 'SIGTERM'), 500); return { ok: true, text: 'restarting this business on the gateway (about a minute without WhatsApp)' }; }
     const token = process.env.SUPERVISOR_TOKEN;
     if (!token) return { error: 'no Supervisor here (not Home Assistant): restart the container by hand' };
     setTimeout(() => fetch('http://supervisor/addons/self/restart', { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => {}), 500);
-    return { ok: true, text: 'restarting the add-on (about a minute without WhatsApp)' };
+    return { ok: true, text: 'restarting the add-on, every business on it (about a minute without WhatsApp)' };
   },
 });
 // The add-on's page (Home Assistant ingress: only the Supervisor's proxy is answered). The switch lives in the brain.
 let testOn = false; // the test switch, as last seen: no update check and no POST /host while Paseo is "down"
 const noteTest = (st) => { testOn = !!st?.on; return st; };
-createIngress({ log, brain: {
+// On a gateway with several businesses it is switched for all of them, and the page lists them.
+const others = async () => (await readBusinesses(DATA)).filter((b) => !b.gone);
+const line = (name, h) => ({ name, state: !h ? 'stopped' : h.ok ? 'ok' : 'starting', version: h?.version ?? null, numbersUp: h?.numbersUp ?? null, numbersTotal: h?.numbersTotal ?? null });
+if (!SLOT) createIngress({ log, brain: {
   state: async () => noteTest(await launcher.brainLocal('GET', '/box-test/paseo-down')),
-  set: async (on) => noteTest(await launcher.brainLocal('POST', '/box-test/paseo-down', { on })),
-} }).listen(INGRESS_PORT, '0.0.0.0');
+  set: async (on) => {
+    const st = noteTest(await launcher.brainLocal('POST', '/box-test/paseo-down', { on }));
+    for (const b of await others()) await launcher.brainLocal('POST', '/box-test/paseo-down', { on }, portsOf(b.slot).brain).catch((err) => log(`${b.name}: the test switch did not reach it (${err.message})`));
+    return st;
+  },
+}, businesses: async () => [line(ownName, await launcher.brainHealth()), ...await Promise.all((await others()).map(async (b) => line(b.name, await launcher.healthOf(portsOf(b.slot).brain))))],
+}).listen(INGRESS_PORT, '0.0.0.0');
+// Which other businesses belong on this gateway: Paseo says (Platform → Add another business), nothing is typed here.
+let newOnes = false; // one was just added: its keys are ready in seconds, so ask again soon
+const askBusinesses = () => (testOn ? Promise.resolve() : syncBusinesses({ data: DATA, log, list: async () => { const r = await call('GET', `/businesses?app=${APP_VERSION}`); newOnes = !!r.businesses?.some((b) => !b.hasKey && !b.retired); return r; },
+  register: (id, keys) => call('POST', `/businesses/${id}/keys`, { json: keys }) }).catch((err) => { if (err.status !== 404) log(`other businesses not read: ${err.message}`); }))
+  .then(() => { if (newOnes) { newOnes = false; setTimeout(askBusinesses, 5_000).unref(); } });
+if (!SLOT) { askBusinesses(); setInterval(askBusinesses, 60_000).unref(); }
 // No gateway version on this box yet (a fresh add-on without a factory version): the first one comes from Paseo.
 while (!launcher.hasRunnable(await launcher.running())) {
   const o = await launcher.checkForUpdate().catch((err) => `failed: ${err.message}`);
@@ -153,7 +179,8 @@ setInterval(() => { check(); syncAccess().catch(() => {}); }, CHECK_MS);
 // The host's facts for Platform's alerts (UPS on battery, the disk), every minute — unless the brain's link carries them.
 setInterval(async () => {
   // The switch turns itself off in the brain after 2 h (or the brain restarted): read it again, not only from the page.
-  if (testOn) await launcher.brainLocal('GET', '/box-test/paseo-down').then(noteTest).catch(() => { testOn = false; });
+  // Another business's gateway is switched by slot 0: read every time.
+  if (testOn || SLOT) await launcher.brainLocal('GET', '/box-test/paseo-down').then(noteTest).catch(() => { testOn = false; });
   if (testOn) return;
   const h = await launcher.brainHealth();
   if (h?.healthOnLink === true) return;

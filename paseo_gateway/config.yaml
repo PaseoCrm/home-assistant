@@ -6,9 +6,9 @@
 # Its one page (1.1.0, owner 16/12/2026: the test switch "Pretend Paseo is down") is Home Assistant ingress: "Open Web
 # UI" behind Home Assistant's own login, answered only to the Supervisor's proxy (ingress.mjs) — still no office port.
 name: Paseo WhatsApp gateway
-version: "1.1.0"
+version: "1.2.0"
 slug: paseo_gateway
-description: Runs this office's WhatsApp numbers for Paseo (one place for WhatsApp). Needs an SSD and a UPS.
+description: Runs this office's WhatsApp numbers for Paseo (one place for WhatsApp), for one business or several. Needs an SSD and a UPS.
 url: https://paseocrm.com
 arch:
   - aarch64
@@ -17,6 +17,8 @@ startup: application
 boot: auto
 host_network: false
 init: false
+# Seconds Home Assistant waits when it stops the app (its default is 10): every business closes its numbers first (up to 18).
+timeout: 25
 ingress: true
 ingress_port: 8099
 panel_title: Paseo gateway
@@ -29,6 +31,9 @@ backup_exclude:
   - "box_key.pem"
   - "ssh/*"
   - "gateway/*"
+  # the other businesses on this gateway (1.2.0): the same, each in its own folder
+  - "businesses/*"
+  - "businesses.json"
 # Plug-and-play (owner 13/12/2026): nothing to type. At the first start the box shows itself in Platform (pending);
 # once a super-admin assigns it, Paseo hands it its tunnel (one DNS name, the servers' host keys, its ports) over HTTPS.
 # The options below only override that (tests, a special office); nut: a Network UPS Tools server to read the UPS from

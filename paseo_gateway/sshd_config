@@ -4,6 +4,7 @@
 #   paseo    Paseo's control key only → the console's fixed words (console.mjs), never a shell
 #   support  Platform's break-glass shell: a short-lived certificate signed by Paseo's shell CA (principal = this box's
 #            name), never a standing key or a password; every command goes through Paseo, which records it
+# On a gateway with several businesses run.sh makes each one's own copy of this (its port, host key, access folder, console).
 # The access files live in /etc/paseo-access (root's, readable): sshd reads them AS the user logging in, and /data is
 # root-only (found by running the image, 13/12/2026: every login was refused). The launcher writes them from Paseo at
 # each start and every 10 minutes; they are not secrets (public keys and a name).

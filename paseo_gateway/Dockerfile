@@ -8,7 +8,7 @@
 FROM node:22-alpine
 # paseo (the console: sshd's ForceCommand runs it, so it needs a real shell) and support (the shell): no password at
 # all ('*' — a locked '!' account is refused by sshd even with a key or a certificate).
-RUN apk add --no-cache openssh-client openssh-server openssh-keygen jq tar \
+RUN apk add --no-cache openssh-client openssh-server openssh-keygen jq tar tini \
  && adduser -D -H -h /tmp -s /bin/sh paseo && adduser -D -H -h /tmp -s /bin/sh support \
  && sed -i -E 's/^(paseo|support):[^:]*:/\1:*:/' /etc/shadow \
  && grep -Eq '^paseo:\*:' /etc/shadow && grep -Eq '^support:\*:' /etc/shadow
@@ -18,4 +18,6 @@ COPY . /opt/paseo-gateway/
 RUN chmod 0755 /opt/paseo-gateway/run.sh /opt/paseo-gateway/console.mjs && rm -rf /opt/paseo-gateway/test \
  && grep -q '^paseo-release ' /opt/paseo-gateway/allowed_signers
 VOLUME ["/data"]
-CMD ["/opt/paseo-gateway/run.sh"]
+# One gateway per business on this device (supervisor.mjs → run.sh each); one business = run.sh alone, as before.
+# tini: the parts of a business that was started again are cleaned up (nobody else is their parent then).
+CMD ["/sbin/tini", "--", "node", "/opt/paseo-gateway/supervisor.mjs"]
